@@ -20,7 +20,11 @@ Module NvrClock
 
     Public Function Run(args As IEnumerable(Of String)) As Integer
         Try
-            Console.WriteLine(RunOnNvr(args, HasFlag(args, "/nvrsetclock")))
+            Dim setClock As Boolean = HasFlag(args, "/nvrsetclock")
+            Console.WriteLine(RunOnNvr(args, Function(userId)
+                                                 If setClock Then SetNvrTime(userId)
+                                                 Return ReadNvrTime(userId)
+                                             End Function))
             Return 0
         Catch ex As Exception
             Console.WriteLine("ERROR " & ex.Message.Replace(vbCr, " ").Replace(vbLf, " "))
@@ -28,7 +32,9 @@ Module NvrClock
         End Try
     End Function
 
-    Private Function RunOnNvr(args As IEnumerable(Of String), setClock As Boolean) As String
+    ' Logs in to the NVR from the config_user row named by the /db... arguments, runs work with the
+    ' login and logs out again. Shared by /nvrclock, /nvrsetclock and /snapshot.
+    Friend Function RunOnNvr(args As IEnumerable(Of String), work As Func(Of Integer, String)) As String
         Dim db As New Dictionary(Of String, String)(StringComparer.OrdinalIgnoreCase) From {
             {"dbserver", "localhost"}, {"dbport", "3306"}, {"dbuser", "user"}, {"dbpass", ""}, {"dbname", "csm"}}
         For Each raw As String In args
@@ -63,8 +69,7 @@ Module NvrClock
             Dim userId As Integer = CHCNetSDK.NET_DVR_Login_V30(ip, port, user, pass, deviceInfo)
             If userId < 0 Then Throw New Exception($"login to {ip} failed (HikVision error {CHCNetSDK.NET_DVR_GetLastError()})")
             Try
-                If setClock Then SetNvrTime(userId)
-                Return ReadNvrTime(userId)
+                Return work(userId)
             Finally
                 CHCNetSDK.NET_DVR_Logout(userId)
             End Try

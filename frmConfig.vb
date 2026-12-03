@@ -16,7 +16,7 @@ Public Class frmConfig
             Using conn As New MySqlConnection(DBConnectionString)
                 conn.Open()
 
-                Dim query As String = "SELECT nvr_ip, nvr_port, nvr_user, nvr_password, cctv_width, cctv_height FROM config_user WHERE pk = 1"
+                Dim query As String = "SELECT nvr_ip, nvr_port, nvr_user, nvr_password, cctv_width, cctv_height FROM config_user LIMIT 1"
 
                 Using cmd As New MySqlCommand(query, conn)
                     Using reader As MySqlDataReader = cmd.ExecuteReader()
@@ -80,7 +80,7 @@ Public Class frmConfig
                 conn.Open()
 
                 ' We use parameterized queries to prevent SQL injection and parsing errors
-                Dim query As String = "UPDATE config_user SET nvr_ip=@ip, nvr_port=@port, nvr_user=@user, nvr_password=@pass, cctv_width=@width, cctv_height=@height WHERE pk = 1"
+                Dim query As String = "UPDATE config_user SET nvr_ip=@ip, nvr_port=@port, nvr_user=@user, nvr_password=@pass, cctv_width=@width, cctv_height=@height"
 
                 Using cmd As New MySqlCommand(query, conn)
                     cmd.Parameters.AddWithValue("@ip", tbNVRIP.Text)
@@ -252,31 +252,183 @@ Public Class frmConfig
         TreeListCameras.BestFitColumns()
     End Sub
 
+    ' Message shown over the preview box when the live view can't start (the SDK draws over it when it plays)
+    Private m_previewMessage As Label
+
+    Private Sub ShowPreviewMessage(text As String)
+        If m_previewMessage Is Nothing Then
+            m_previewMessage = New Label With {
+                .Dock = DockStyle.Fill,
+                .TextAlign = ContentAlignment.MiddleCenter,
+                .ForeColor = Color.White,
+                .BackColor = Color.Black,
+                .Font = New Font(Me.Font.FontFamily, 10.0F)
+            }
+            pictureBoxPreview.Controls.Add(m_previewMessage)
+        End If
+        m_previewMessage.Text = text
+        m_previewMessage.Visible = text <> ""
+    End Sub
+
+    Private Shared Function HikErrorText(code As UInteger) As String
+        Select Case code
+            Case 4 : Return "channel number not valid on this NVR"
+            Case 7 : Return "could not connect to the NVR"
+            Case 10 : Return "timed out receiving the video"
+            Case 23 : Return "not supported by this device"
+            Case 64, 65 : Return "the HikVision player files (PlayCtrl.dll etc.) could not be loaded"
+            Case 416, 418 : Return "no video stream from the camera"
+            Case Else : Return "see the HikVision SDK error list"
+        End Select
+    End Function
+
     Private Sub StopLivePreview()
         If m_lRealHandlePreview >= 0 Then
             CHCNetSDK.NET_DVR_StopRealPlay(m_lRealHandlePreview)
             m_lRealHandlePreview = -1
         End If
+        ShowPreviewMessage("")
+        If m_previewCheck IsNot Nothing Then m_previewCheck.Stop()
+        SetPreviewStatus("")
 
         ' Force the picture box to clear the old frozen frame
         pictureBoxPreview.Invalidate()
     End Sub
 
-    Private Sub StartLivePreview(channelId As Integer)
+    Private Sub StartLivePreview(channelId As Integer, Optional mainOnly As Boolean = False)
         StopLivePreview()
+        If Not mainOnly Then m_subResult = ""
+        m_codecs = CodecText(channelId)
 
-        Dim previewInfo As New CHCNetSDK.NET_DVR_PREVIEWINFO()
-        previewInfo.lChannel = channelId
-        previewInfo.dwStreamType = 1 ' 1 = Sub Stream (Faster, lower resolution preview)
-        previewInfo.dwLinkMode = 0   ' 0 = TCP
-        previewInfo.bBlocked = True
-        previewInfo.hPlayWnd = pictureBoxPreview.Handle
+        ' Sub stream first (faster, lower resolution); some cameras (e.g. added to the NVR over ONVIF, or with the
+        ' sub stream switched off) only have a main stream, so fall back to that - the main player uses it too.
+        Dim errorCode As UInteger = 0
+        For Each streamType As UInteger In If(mainOnly, {0UI}, {1UI, 0UI}) ' 1 = Sub Stream, 0 = Main Stream
+            Dim previewInfo As New CHCNetSDK.NET_DVR_PREVIEWINFO()
+            previewInfo.lChannel = channelId
+            previewInfo.dwStreamType = streamType
+            previewInfo.dwLinkMode = 0   ' 0 = TCP
+            previewInfo.bBlocked = True
+            previewInfo.hPlayWnd = pictureBoxPreview.Handle
 
-        m_lRealHandlePreview = CHCNetSDK.NET_DVR_RealPlay_V40(m_lUserID, previewInfo, Nothing, IntPtr.Zero)
+            m_previewBytes = 0
+            m_lRealHandlePreview = CHCNetSDK.NET_DVR_RealPlay_V40(m_lUserID, previewInfo, m_previewDataCallback, IntPtr.Zero)
+            If m_lRealHandlePreview >= 0 Then
+                m_previewChannel = channelId
+                m_previewStream = If(streamType = 0UI, "main", "sub")
+                SetPreviewStatus($"channel {channelId} {m_previewStream} stream: connecting...")
+                If m_previewCheck Is Nothing Then
+                    m_previewCheck = New Timer With {.Interval = 5000}
+                    AddHandler m_previewCheck.Tick, AddressOf PreviewCheck_Tick
+                End If
+                m_previewCheck.Stop()
+                m_previewCheck.Start()
+                Return
+            End If
+            errorCode = CHCNetSDK.NET_DVR_GetLastError()
+            Console.WriteLine($"[PREVIEW ERROR] Stream type {streamType} failed on channel {channelId}. Code: {errorCode}")
+        Next
 
-        If m_lRealHandlePreview < 0 Then
-            Dim errorCode As UInteger = CHCNetSDK.NET_DVR_GetLastError()
-            Console.WriteLine($"[PREVIEW ERROR] Failed to start stream. Code: {errorCode}")
+        ShowPreviewMessage($"No live view for channel {channelId}: HikVision error {errorCode} ({HikErrorText(errorCode)})")
+        SetPreviewStatus($"channel {channelId}: HikVision error {errorCode}")
+    End Sub
+
+    ' --- Preview diagnostics: is the NVR sending video, and is the HikVision player drawing it? ---
+    Private m_previewBytes As Long
+    Private m_previewChannel As Integer
+    Private m_previewStream As String = ""
+    Private m_previewCheck As Timer
+    Private m_baseTitle As String
+    Private m_codecs As String = ""     ' e.g. "main H.265, sub H.264"
+    Private m_subResult As String = ""  ' what happened on the sub stream before falling back to main
+
+    ' The camera's video format for its main and sub streams, as the NVR reports it
+    Private Function CodecText(channelId As Integer) As String
+        Try
+            Dim size As Integer = Marshal.SizeOf(GetType(CHCNetSDK.NET_DVR_COMPRESSIONCFG_V30))
+            Dim ptr As IntPtr = Marshal.AllocHGlobal(size)
+            Try
+                Dim returned As UInteger = 0
+                If Not CHCNetSDK.NET_DVR_GetDVRConfig(m_lUserID, CHCNetSDK.NET_DVR_GET_COMPRESSCFG_V30, channelId, ptr, CType(size, UInteger), returned) Then
+                    Return $"codec unknown (error {CHCNetSDK.NET_DVR_GetLastError()})"
+                End If
+                Dim cfg = CType(Marshal.PtrToStructure(ptr, GetType(CHCNetSDK.NET_DVR_COMPRESSIONCFG_V30)), CHCNetSDK.NET_DVR_COMPRESSIONCFG_V30)
+                Return $"main {EncName(cfg.struNormHighRecordPara.byVideoEncType)}, sub {EncName(cfg.struNetPara.byVideoEncType)}"
+            Finally
+                Marshal.FreeHGlobal(ptr)
+            End Try
+        Catch ex As Exception
+            Return "codec unknown"
+        End Try
+    End Function
+
+    Private Shared Function EncName(t As Byte) As String
+        Select Case t
+            Case 0 : Return "Hik H.264"
+            Case 1 : Return "H.264"
+            Case 2 : Return "MPEG4"
+            Case 7 : Return "MJPEG"
+            Case 8 : Return "MPEG2"
+            Case 9 : Return "SVAC"
+            Case 10 : Return "H.265"
+            Case &HFE : Return "auto"
+            Case Else : Return $"type {t}"
+        End Select
+    End Function
+    ' Kept in a field so the garbage collector can't free it while the SDK still calls it
+    Private ReadOnly m_previewDataCallback As CHCNetSDK.REALDATACALLBACK = AddressOf PreviewData
+
+    Private Sub PreviewData(lRealHandle As Integer, dwDataType As UInteger, ByRef pBuffer As Byte, dwBufSize As UInteger, pUser As IntPtr)
+        If dwDataType <> 1UI Then System.Threading.Interlocked.Add(m_previewBytes, CLng(dwBufSize)) ' 1 = stream header
+    End Sub
+
+    <DllImport("PlayCtrl.dll")>
+    Private Shared Function PlayM4_GetPlayedFrames(nPort As Integer) As UInteger
+    End Function
+
+    <DllImport("PlayCtrl.dll")>
+    Private Shared Function PlayM4_GetLastError(nPort As Integer) As UInteger
+    End Function
+
+    Private Sub SetPreviewStatus(text As String)
+        If m_baseTitle Is Nothing Then m_baseTitle = Me.Text
+        Me.Text = If(text = "", m_baseTitle, $"{m_baseTitle} - preview {text}")
+    End Sub
+
+    Private Sub PreviewCheck_Tick(sender As Object, e As EventArgs)
+        m_previewCheck.Stop()
+        If m_lRealHandlePreview < 0 Then Return
+
+        Dim kb As Long = System.Threading.Interlocked.Read(m_previewBytes) \ 1024
+        Dim frames As Long = -1, playErr As Long = -1, port As Integer = -1
+        Try
+            port = CHCNetSDK.NET_DVR_GetRealPlayerIndex(m_lRealHandlePreview)
+            If port >= 0 Then
+                Dim played As UInteger = PlayM4_GetPlayedFrames(port)
+                frames = If(played = UInteger.MaxValue, -1L, CLng(played)) ' 0xFFFFFFFF = the player isn't playing
+                playErr = PlayM4_GetLastError(port)
+            End If
+        Catch ex As Exception
+            Console.WriteLine($"[PREVIEW] PlayCtrl check failed: {ex.Message}")
+        End Try
+
+        Dim where As String = $"Channel {m_previewChannel} ({m_previewStream} stream)"
+        Dim result As String = $"{m_previewStream} {kb:N0} KB / {If(frames < 0, "not decoding", frames.ToString("N0") & " frames")}"
+        SetPreviewStatus($"channel {m_previewChannel} ({m_codecs}): {If(m_subResult = "", "", m_subResult & "; ")}{result} (player port {port}, error {playErr})")
+
+        ' The sub stream isn't showing: try the main stream (the one the main player uses)
+        If frames <= 0 AndAlso m_previewStream = "sub" Then
+            Dim channel As Integer = m_previewChannel
+            Dim subResult As String = result
+            StartLivePreview(channel, mainOnly:=True)
+            m_subResult = subResult
+            Return
+        End If
+
+        If kb = 0 Then
+            ShowPreviewMessage($"{where}: connected, but the NVR sent no video in 5 seconds (NVR error {CHCNetSDK.NET_DVR_GetLastError()}). Check the camera shows live view on the NVR itself.")
+        ElseIf frames <= 0 Then
+            ShowPreviewMessage($"{where}: {kb:N0} KB of video received but none of it could be shown ({m_codecs}; player error {playErr}). The camera may use a video format (e.g. H.265+/Smart Codec) the player can't decode, or the PC's graphics can't display it.")
         End If
     End Sub
 
@@ -384,6 +536,7 @@ Public Class frmConfig
         ' Ignore clicks on the main "Hikvision NVR" root folder
         If e.Node Is Nothing OrElse e.Node.ParentNode Is Nothing Then
             StopLivePreview()
+            ShowPreviewMessage("Click a camera above to see its live view")
             Return
         End If
 
@@ -396,8 +549,13 @@ Public Class frmConfig
             End If
 
         Else
-            ' Camera is offline, ensure the preview box is stopped and cleared
-            StopLivePreview()
+            ' The NVR lists the camera as offline; try it anyway, and say so if it doesn't play
+            Dim channelID As Integer
+            If Integer.TryParse(e.Node.GetValue(1).ToString(), channelID) Then
+                StartLivePreview(channelID) ' shows the HikVision error if it can't play
+            Else
+                StopLivePreview()
+            End If
         End If
     End Sub
 

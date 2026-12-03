@@ -405,7 +405,7 @@ Public Class frmMain
             Using conn As New MySqlConnection(connString)
                 conn.Open()
 
-                Dim query As String = "SELECT nvr_ip, nvr_port, nvr_user, nvr_password, cctv_width, cctv_height FROM config_user WHERE pk = 1"
+                Dim query As String = "SELECT nvr_ip, nvr_port, nvr_user, nvr_password, cctv_width, cctv_height FROM config_user LIMIT 1"
 
                 Using cmd As New MySqlCommand(query, conn)
                     Using reader As MySqlDataReader = cmd.ExecuteReader()
